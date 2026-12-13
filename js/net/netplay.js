@@ -11,9 +11,13 @@ import { Link, ICE_ONLINE } from './link.js';
 import { packSDP, unpackSDP } from './sdp.js';
 import { packState, unpackState, packInput, unpackInput, kindOf, KIND_STATE, KIND_INPUT } from './state.js';
 import { VERSION } from '../version.js';
+import { pace } from '../core/pace.js';
 
 export const NET_PROTO = 1;
 export const MAX_PLAYERS = 4;
+// the race and the controls, about 60 times a second whatever the screen's rate (a little
+// over 60: a 60 Hz screen's frames that come early still go, every one)
+const SEND_HZ = 62;
 const params = new URLSearchParams(location.search);
 const sigURL = () => params.get('sig') || undefined; // tests: a local stand-in for the cloud server
 const rid = () => Math.random().toString(36).slice(2, 12);
@@ -77,7 +81,10 @@ class Peer {
     L.onmessage = (m) => { this._heard(); net._message(this, m); };
     L.onfast = (buf) => { this._heard(); net._fast(this, buf); };
   }
-  send(m) { if (this.link.isOpen) this.link.send(m); }
+  // (as soon as the reliable channel is open: a hello can reach the host before its
+  // fast channel is even announced, and a welcome held back for that was lost: the
+  // phone joining then waited 45 s for nothing)
+  send(m) { this.link.send(m); }
   _heard() {
     this.heard = performance.now();
     if (this.stalled) { this.stalled = false; this.net._stall(this, false); }
@@ -134,6 +141,7 @@ export class NetPlay {
     // guest: the host's race
     this.snaps = []; this.evq = []; this.clock = new HostClock(); this.iseq = 0; this.nitros = 0;
     this._waiters = [];
+    this._stateDue = pace(SEND_HZ); this._inputDue = pace(SEND_HZ);
   }
 
   on(type, fn) { this.handlers[type] = fn; }
@@ -164,6 +172,9 @@ export class NetPlay {
       const code = String(1000 + Math.floor(Math.random() * 9000));
       const sig = new CloudSignal(ROOM_PREFIX + code, sigURL());
       try { await sig.open(); } catch (e) { last = e; if (e.message === 'taken') continue; throw e; }
+      // (cancelled while the server answered: the room must not stay open, or a phone
+      // typing its code would still be let in)
+      if (this.closed) { sig.close(); throw new Error('closed'); }
       this._roomSig(sig, code);
       return code;
     }
@@ -219,6 +230,7 @@ export class NetPlay {
     if (!this.sig) {
       const sig = new CloudSignal(ROOM_PREFIX + 'g' + rid(), sigURL());
       await sig.open();
+      if (this.closed) { sig.close(); throw new Error('closed'); }
       this.sig = sig;
       sig.onclose = () => { if (this.sig === sig) this.sig = null; };
     }
@@ -256,7 +268,9 @@ export class NetPlay {
     const peer = new Peer(this, true, []);
     peer.qr = true;
     this.peers.push(peer);
-    return packSDP(await peer.link.offer(true), VERSION);
+    const offer = await peer.link.offer(true);
+    if (this.closed) { peer.close(); return null; } // (gone meanwhile: nothing to show)
+    return packSDP(offer, VERSION);
   }
   // host: the answer read with the camera from the phone that read our code
   async acceptQR(text) {
@@ -359,7 +373,12 @@ export class NetPlay {
   // host: let one player go (the others play on)
   drop(player) {
     const p = this.peers.find((x) => x.player === player);
-    if (p) { this.peers.splice(this.peers.indexOf(p), 1); p.send({ t: 'bye' }); p.link.hush(); setTimeout(() => p.close(), 250); }
+    if (p) {
+      this.peers.splice(this.peers.indexOf(p), 1);
+      // gone already: its link closing (the other phone's goodbye closes it too) is no loss
+      clearInterval(p._pt); p.link.onclose = null;
+      p.send({ t: 'bye' }); p.link.hush(); setTimeout(() => p.close(), 250);
+    }
     for (const [k, v] of Object.entries(this.seats)) if (v === player) delete this.seats[k];
   }
 
@@ -404,17 +423,23 @@ export class NetPlay {
   // what happened in it this frame
   sendRace(race, events, flags = 0) {
     const now = performance.now();
-    this.seq++;
-    for (const p of this.peers) if (p.open) p.link.sendFast(packState(race, this.seq, now, p.rseq, flags));
+    // (the state at a steady rate; what happened always, with its time)
+    if (this._stateDue(now)) {
+      this.seq++;
+      for (const p of this.peers) if (p.open) p.link.sendFast(packState(race, this.seq, now, p.rseq, flags));
+    }
     if (events.length) this.send({ t: 'ev', ht: now, e: events });
   }
   // guest: start over for a new race
   resetStream() { this.snaps.length = 0; this.evq.length = 0; }
   // guest: this phone's controls, numbered
+  // (numbered every frame, for the prediction; sent at a steady rate: a number that does
+  // not go out is covered by the next one, and a nitro press by its count)
   sendInput(steer, throttle, brake, nitroPressed) {
     if (nitroPressed) this.nitros = (this.nitros + 1) & 255;
+    this.iseq++;
     const h = this.host;
-    if (h) h.link.sendFast(packInput(++this.iseq, { steer, throttle, brake }, this.nitros));
+    if (h && this._inputDue()) h.link.sendFast(packInput(this.iseq, { steer, throttle, brake }, this.nitros));
   }
   // guest: the two snapshots around time t (host clock): [a, b, k]
   around(t) {

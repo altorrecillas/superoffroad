@@ -71,6 +71,25 @@ function playerRing(color) {
   return m;
 }
 
+// With no shadow map (MÍNIMA), a soft dark patch under each truck keeps it on the ground
+let _blobTex = null;
+function blobShadow() {
+  if (!_blobTex) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 64;
+    const g = c.getContext('2d'), gr = g.createRadialGradient(32, 32, 4, 32, 32, 31);
+    gr.addColorStop(0, 'rgba(0,0,0,1)'); gr.addColorStop(0.55, 'rgba(0,0,0,0.75)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+    _blobTex = new THREE.CanvasTexture(c);
+  }
+  const geo = new THREE.PlaneGeometry(4.4, 2.9); // (long along the truck: its heading turns +x)
+  geo.rotateX(-Math.PI / 2);
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0x000000, alphaMap: _blobTex, transparent: true, opacity: 0.5, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, fog: false }));
+  m.renderOrder = 3;
+  m.frustumCulled = false;
+  return m;
+}
+
 // The racing line (option LÍNEA DE CARRERA): chevrons on the ground along the line
 // ahead of the player, green where the truck can keep its speed, amber where it should
 // lift and red where it has to brake, from the jump-aware speed profile of its own
@@ -155,10 +174,10 @@ export class RaceWorld {
     const [tpl, buggy] = await Promise.all([loadTruckTemplate('truck'), loadTruckTemplate('buggy'), loadTerrainTextures(this.view.renderer), loadPropsTemplate()]);
     this.template = tpl;
     this.templates = { truck: tpl, buggy: buggy || tpl };
-    const low = this.view.qualityName === 'low';
-    this.stadium = new Stadium({ density: low ? 0.55 : 1, shadows: !low });
+    const q = this.view.q, low = this.view.qualityName === 'low' || this.view.qualityName === 'tv';
+    this.stadium = new Stadium({ density: q.crowd ?? (low ? 0.55 : 1), shadows: !low, coarse: this.view.qualityName === 'tv' });
     this.scene.add(this.stadium.group);
-    this.fx = new FX(this.scene, this.view.qualityName);
+    this.fx = new FX(this.scene, this.view.qualityName, q.fx);
     this.pickups = new PickupViews(this.scene);
     this._setupScreenCam();
   }
@@ -174,11 +193,11 @@ export class RaceWorld {
     this.view.setTime(time, rain);
     this.timeName = time;
     this.raining = !!rain;
-    this.terrain = buildTerrain(track, { marksSize: this.view.q.marks, hiq: this.view.qualityName === 'high', volcano: def.volcano, renderer: this.view.renderer });
+    this.terrain = buildTerrain(track, { step: this.view.q.terrainStep, marksSize: this.view.q.marks, hiq: this.view.qualityName === 'high', volcano: def.volcano, renderer: this.view.renderer });
     this.terrain.userData.uniforms.uLava.value = time === 'night' ? 1 : time === 'sunset' ? 0.55 : 0.28;
     this.terrain.userData.uniforms.uRain.value = rain ? 1 : 0;
     this._setRain(rain, time);
-    this.barriers = buildBarriers(track);
+    this.barriers = buildBarriers(track, { step: this.view.qualityName === 'tv' ? 0.9 : 0.42 });
     this.water = buildWater(track);
     this.props = buildProps(track, def);
     this.trackGroup.add(this.terrain, this.barriers, this.water, this.props);
@@ -254,6 +273,8 @@ export class RaceWorld {
       return v;
     });
     for (const m of this.rings || []) if (m) { this.scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+    for (const m of this.blobs || []) { this.scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+    this.blobs = this.view.renderer.shadowMap.enabled ? [] : race.racers.map(() => { const m = blobShadow(); this.scene.add(m); return m; });
     this.rings = race.racers.map((r) => {
       if (!mine(r)) return null;
       const m = playerRing(paintOf(r.entry.truckId, r.entry.livery).color);
@@ -272,8 +293,8 @@ export class RaceWorld {
 
   _setRain(on, time) {
     if (!this.rainLayers && on) {
-      const low = this.view.qualityName === 'low';
-      this.rainLayers = [rainLayer(low ? 1400 : 2600, [150, 46, 104], false), rainLayer(low ? 450 : 800, [34, 22, 34], true)];
+      const tv = this.view.qualityName === 'tv', low = tv || this.view.qualityName === 'low';
+      this.rainLayers = [rainLayer(tv ? 800 : low ? 1400 : 2600, [150, 46, 104], false), rainLayer(tv ? 250 : low ? 450 : 800, [34, 22, 34], true)];
       for (const l of this.rainLayers) this.scene.add(l);
     }
     for (const l of this.rainLayers || []) {
@@ -293,6 +314,22 @@ export class RaceWorld {
     this.leader = 0;
   }
   showRings(on) { for (const m of this.rings || []) if (m) m.visible = on; }
+
+  // Every shader this race can need, compiled before the start (during the fly-over) rather
+  // than the first time it shows up: the first nitro flames, sparks, splash or confetti
+  // would otherwise freeze the race a moment, long on a TV stick or a cheap phone. Where
+  // the browser compiles in the background (KHR_parallel_shader_compile) nothing waits for
+  // it. What starts hidden (the racing line, a ghost, pickups not yet out) is shown for the
+  // compiler only (the materials are gathered at once; the compiling goes on after)
+  warmUp(camera) {
+    const hidden = [], r = this.view.renderer;
+    this.scene.traverse((o) => { if (!o.visible) { hidden.push(o); o.visible = true; } });
+    try {
+      if (r.compileAsync) r.compileAsync(this.scene, camera || this.view.camera).catch(() => {});
+      else r.compile(this.scene, camera || this.view.camera);
+    } catch (e) { /* drawn the slow way, then */ }
+    for (const o of hidden) o.visible = false;
+  }
 
   setPalette(name) { this.gpal = GUIDE_PAL[name] || GUIDE_PAL.normal; }
 
@@ -525,6 +562,18 @@ export class RaceWorld {
         // brighter on the grid so you find yourself, then a steady glow
         const start = race.state === 'countdown' || race.time < 2.5;
         ring.material.uniforms.opacity.value = start ? 0.7 + 0.3 * Math.sin(performance.now() / 110) : 0.8;
+      }
+      const blob = this.blobs && this.blobs[i];
+      if (blob) {
+        // flat on the ground under the truck, fainter and wider the higher it flies
+        const gy = track.heightAt(s.x, s.z);
+        track.normalAt(s.x, s.z, _n);
+        _nv.set(_n[0], _n[1], _n[2]).normalize();
+        blob.quaternion.setFromUnitVectors(_up, _nv).multiply(_qy.setFromAxisAngle(_up, -s.h));
+        blob.position.set(s.x, gy + 0.05, s.z);
+        const up = clamp((s.y - gy) / 4, 0, 1);
+        blob.material.opacity = 0.5 * (1 - up * 0.75);
+        blob.scale.setScalar(1 + up * 0.4);
       }
       v.setLod(this.view.camera.position.distanceToSquared(v.root.position) > 900);
       if (r.prog > leadProg && !r.finished) { leadProg = r.prog; this.leader = i; }

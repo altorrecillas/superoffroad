@@ -5,7 +5,7 @@
 
 import * as THREE from 'three';
 import { gltfLoader } from './gltf.js';
-import { mergeParts } from './merge.js';
+import { mergeParts, mergeStatic, freezeStatic } from './merge.js';
 import { rng, clamp } from '../sim/util.js';
 import { BARRIER_ISO } from '../sim/track.js';
 
@@ -505,6 +505,10 @@ export function buildProps(track, def) {
       group.add(im);
     }
   }
+
+  // the fixed pieces joined by look and their matrices worked out once (the flagman moves)
+  mergeStatic(group, { keep: [group.userData.flagman] });
+  freezeStatic(group, [group.userData.flagman]);
 
   group.userData.update = (dt, race) => {
     const vol = group.userData.volcano;

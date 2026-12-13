@@ -4,6 +4,8 @@
 
 import * as THREE from 'three';
 import { rng } from '../sim/util.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeStatic, freezeStatic } from './merge.js';
 
 // stadium floor outline (rounded rectangle) - the wall's inner face
 export const BOWL = { A: 66.6, B: 41.6, R: 13 };
@@ -225,6 +227,7 @@ export class Stadium {
     this.group.name = 'stadium';
     this.density = opts.density ?? 1;
     this.castShadows = opts.shadows ?? true;
+    this.coarse = !!opts.coarse; // MÍNIMA: the stands swept in longer steps (a third of the triangles)
     this.r = rng(1989);
     this.time = 0;
     this.excite = 0.08;
@@ -232,6 +235,10 @@ export class Stadium {
     this._build();
     // low quality: the stands and towers stop casting (a big share of the shadow pass)
     if (!this.castShadows) this.group.traverse((o) => { o.castShadow = false; });
+    // the lamps, poles, masts and frames joined by look (hundreds of draws down to a few),
+    // and nothing here moves: no matrices to work out every frame
+    mergeStatic(this.group, { keep: [this.screen] });
+    freezeStatic(this.group);
   }
 
   _build() {
@@ -301,11 +308,12 @@ export class Stadium {
     o += 0.6; prof.push([o, h, 3]);
     prof.push([o, -1, 3]);
     this.standTop = h; this.standDepth = o;
-    const standPts = outline(0, 0.6);
+    const standStep = this.coarse ? 1.8 : 0.6;
+    const standPts = outline(0, standStep);
     const seatCols = [new THREE.Color(0x1d3f9a), new THREE.Color(0xb0201a), new THREE.Color(0xd9a40e), new THREE.Color(0x2b2f36)];
     const colorAt = (c, ci, s) => {
       const block = Math.floor(s / 24);
-      const aisle = (s % 24) < 1.3;
+      const aisle = (s % 24) < Math.max(1.3, standStep); // (with long steps an aisle still lands on one)
       if (ci === 1) {
         if (aisle) c.setRGB(0.5, 0.49, 0.47);
         else c.copy(seatCols[(block * 7) % 3]).multiplyScalar(0.8);
@@ -395,32 +403,48 @@ export class Stadium {
     G.add(screen);
     this.screen = scr;
 
-    // flags along the rim
-    this.flags = [];
+    // flags along the rim: all of them one mesh (one draw instead of one each), waving in
+    // the vertex shader, each with its own phase. aWave: how far along the flag (0 at the
+    // pole), its phase; aSway: the way its cloth swings
     const flagCols = [0xd8231f, 0xffffff, 0x1f4fd8, 0xf2c014];
     const flagGeo = new THREE.PlaneGeometry(2.2, 1.3, 8, 1);
     flagGeo.translate(1.1, 0, 0);
     const poleGeo = new THREE.CylinderGeometry(0.08, 0.08, 5, 5);
     const poleMat = new THREE.MeshStandardMaterial({ color: 0xcfd2d6, metalness: 0.7, roughness: 0.3 });
     const rimPts = outline(this.standDepth - 0.3, 1);
+    const flagGeos = [], fc = new THREE.Color(), fmx = new THREE.Matrix4(), sway = new THREE.Vector3();
     for (let i = 0; i < rimPts.length; i += 18) {
       const p = rimPts[i];
       const pole = new THREE.Mesh(poleGeo, poleMat);
       pole.position.set(p.x, this.standTop + 2.5, p.z);
       G.add(pole);
-      const fm = new THREE.MeshStandardMaterial({ color: flagCols[(i / 18) % 4 | 0], roughness: 0.7, side: THREE.DoubleSide });
-      fm.onBeforeCompile = (sh) => {
-        sh.uniforms.uTime = this.flagTime || (this.flagTime = { value: 0 });
-        sh.vertexShader = 'uniform float uTime;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
-          float w = position.x / 2.2;
-          transformed.z += sin(uTime * 6.0 + position.x * 2.5 + ${(i * 0.37).toFixed(2)}) * 0.25 * w;
-          transformed.y += sin(uTime * 4.0 + position.x * 1.7) * 0.06 * w;`);
-      };
-      const flag = new THREE.Mesh(flagGeo, fm);
-      flag.position.set(p.x, this.standTop + 4.3, p.z);
-      flag.rotation.y = Math.atan2(-p.nx, -p.nz) + Math.PI / 2;
-      G.add(flag);
+      const g = flagGeo.clone(), n = g.attributes.position.count, ry = Math.atan2(-p.nx, -p.nz) + Math.PI / 2;
+      const wave = new Float32Array(n * 2), sw = new Float32Array(n * 3), cols = new Float32Array(n * 3);
+      fc.set(flagCols[(i / 18) % 4 | 0]);
+      sway.set(0, 0, 1).applyAxisAngle(new THREE.Vector3(0, 1, 0), ry);
+      for (let k = 0; k < n; k++) {
+        wave[k * 2] = g.attributes.position.getX(k) / 2.2; wave[k * 2 + 1] = i * 0.37;
+        sw[k * 3] = sway.x; sw[k * 3 + 1] = sway.y; sw[k * 3 + 2] = sway.z;
+        cols[k * 3] = fc.r; cols[k * 3 + 1] = fc.g; cols[k * 3 + 2] = fc.b;
+      }
+      g.setAttribute('aWave', new THREE.BufferAttribute(wave, 2));
+      g.setAttribute('aSway', new THREE.BufferAttribute(sw, 3));
+      g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+      g.applyMatrix4(fmx.makeRotationY(ry).setPosition(p.x, this.standTop + 4.3, p.z));
+      flagGeos.push(g);
     }
+    const fm = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, side: THREE.DoubleSide });
+    fm.onBeforeCompile = (sh) => {
+      sh.uniforms.uTime = this.flagTime || (this.flagTime = { value: 0 });
+      sh.vertexShader = 'uniform float uTime;\nattribute vec2 aWave;\nattribute vec3 aSway;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+        float w = aWave.x;
+        transformed += aSway * sin(uTime * 6.0 + w * 5.5 + aWave.y) * 0.25 * w;
+        transformed.y += sin(uTime * 4.0 + w * 3.74) * 0.06 * w;`);
+    };
+    const flags = new THREE.Mesh(mergeGeometries(flagGeos, false), fm);
+    for (const g of flagGeos) g.dispose();
+    flags.name = 'flags';
+    G.add(flags);
 
     this._buildCrowd(seatRows);
   }

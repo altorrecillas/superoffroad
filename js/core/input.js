@@ -34,7 +34,8 @@ export class Input {
   _ui(action, src) { for (const f of this.uiHandlers.slice()) if (f(action, src) === true) break; }
 
   _key(e, isDown) {
-    const c = e.code;
+    // (a TV remote's keys may come with a name but no key code)
+    const c = e.code || e.key;
     if (isDown) {
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab'].includes(c)) e.preventDefault();
       if (!this.down.has(c)) {
@@ -47,7 +48,8 @@ export class Input {
           }
         }
         const ui = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right',
-          Enter: 'ok', Space: 'ok', NumpadEnter: 'ok', Escape: 'back', Backspace: 'back', KeyP: 'pause', KeyM: 'mute' }[c];
+          Enter: 'ok', Space: 'ok', NumpadEnter: 'ok', Escape: 'back', Backspace: 'back', KeyP: 'pause', KeyM: 'mute',
+          MediaPlayPause: 'pause', ContextMenu: 'pause' }[c]; // (a TV remote's play/pause and menu buttons)
         if (ui) this._ui(ui, 'keys');
       }
       this.down.add(c);

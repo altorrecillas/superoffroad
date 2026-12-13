@@ -100,13 +100,15 @@ export class LanFinder {
       this._emit();
     };
     this._probe();
-    this.t = setInterval(() => this._probe(), 2500);
   }
+  // every second while nothing has turned up (a game just created shows at once), every
+  // 2.5 s once there is a list to keep up to date
   _probe() {
     if (!this.sig) return;
     if (!this.alive()) { this.stop(); return; }
     const now = performance.now();
     for (const [k, g] of this.games) if (now - g.seen > 6500) this.games.delete(k); // gone (or started)
+    this.t = setTimeout(() => this._probe(), this.games.size ? 2500 : 1000);
     this._emit();
     for (let s = 1; s <= LAN_SLOTS; s++) this.sig.offer(beaconId(this.key, s), PROBE_SDP, 'dc_' + rid(), { probe: 1 });
   }
@@ -117,5 +119,5 @@ export class LanFinder {
     this._last = sig;
     if (this.onlist) this.onlist(list);
   }
-  stop() { this.closed = true; clearInterval(this.t); if (this.sig) this.sig.close(); this.sig = null; }
+  stop() { this.closed = true; clearTimeout(this.t); if (this.sig) this.sig.close(); this.sig = null; }
 }

@@ -10,6 +10,11 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { FXAAPass } from 'three/addons/postprocessing/FXAAPass.js';
 
 export const QUALITY = {
+  // MÍNIMA: TV sticks and boxes (a Fire TV: a cheap phone's chip driving a 1080p screen)
+  // and the weakest phones. No shadow map (a whole second drawing of the scene, and
+  // cheaper shaders without it), a cap on the pixels drawn whatever size the browser
+  // says the screen is, a thinner crowd, a coarser terrain mesh, fewer particles
+  tv: { dpr: 1, minDpr: 0.5, shadow: 0, bloom: false, aa: 'none', marks: 512, post: false, terrainStep: 3, maxPixels: 640 * 360 * 1.3, crowd: 0.28, fx: 0.3 },
   low: { dpr: 1, minDpr: 0.6, shadow: 1024, bloom: false, aa: 'none', marks: 1024, post: false, terrainStep: 2 },
   medium: { dpr: 1.5, minDpr: 0.7, shadow: 2048, bloom: true, aa: 'fxaa', marks: 2048, post: true, terrainStep: 2 },
   high: { dpr: 1.75, minDpr: 0.85, shadow: 4096, bloom: true, aa: 'smaa', marks: 2048, post: true, terrainStep: 2 },
@@ -75,10 +80,11 @@ export class Scene3D {
     r.outputColorSpace = THREE.SRGBColorSpace;
     r.toneMapping = THREE.ACESFilmicToneMapping;
     r.toneMappingExposure = 1.0;
-    r.shadowMap.enabled = true;
+    r.shadowMap.enabled = this.q.shadow > 0;
     r.shadowMap.type = THREE.PCFShadowMap;
-    this.maxDpr = Math.min(window.devicePixelRatio || 1, this.q.dpr);
+    this.maxDpr = this._capDpr(window.innerWidth, window.innerHeight);
     this.dpr = this.maxDpr;
+    this.budget = 1000 / 60; // ms a frame (1000/30 when the game is held at 30)
     r.setPixelRatio(this.dpr);
     this.ftAvg = 16; this.dynT = 0;
     container.appendChild(r.domElement);
@@ -90,8 +96,8 @@ export class Scene3D {
 
     // lights
     this.sun = new THREE.DirectionalLight(0xffffff, 3);
-    this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(this.q.shadow, this.q.shadow);
+    this.sun.castShadow = this.q.shadow > 0;
+    this.sun.shadow.mapSize.set(this.q.shadow || 512, this.q.shadow || 512);
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.04;
     this.sun.shadow.radius = 2.5;
@@ -147,7 +153,7 @@ export class Scene3D {
     if (this.grade) { this.grade.uniforms.uSat.value = rain ? 0.94 : 1.14; this.grade.uniforms.uContrast.value = rain ? 1.03 : 1.06; }
     this._buildEnv(t);
     this._placeSun();
-    this._spots(!!t.spots && this.qualityName !== 'low');
+    this._spots(!!t.spots && this.qualityName !== 'low' && this.qualityName !== 'tv');
   }
 
   // floodlights from the four towers (night only, no shadows)
@@ -267,6 +273,11 @@ export class Scene3D {
 
   resize() {
     const w = this.container.clientWidth || window.innerWidth, h = this.container.clientHeight || window.innerHeight;
+    // (a pixel cap follows the screen's size)
+    if (this.q.maxPixels) {
+      this.maxDpr = this._capDpr(w, h);
+      if (this.dpr > this.maxDpr + 1e-3) { this.dpr = this.maxDpr; this.renderer.setPixelRatio(this.dpr); }
+    }
     this.renderer.setSize(w, h, false);
     this.renderer.domElement.style.width = w + 'px';
     this.renderer.domElement.style.height = h + 'px';
@@ -330,15 +341,32 @@ export class Scene3D {
     cam.aspect = this.camera.aspect; cam.updateProjectionMatrix();
   }
 
-  // dynamic resolution: keep the frame time under budget
+  // the pixel ratio for a w x h screen: the quality's, the screen's, and no more pixels
+  // than the quality's cap
+  _capDpr(w, h) {
+    let d = Math.min(window.devicePixelRatio || 1, this.q.dpr);
+    if (this.q.maxPixels && w * h * d * d > this.q.maxPixels) d = Math.sqrt(this.q.maxPixels / (w * h));
+    return d;
+  }
+
+  // the time a frame may take. Given more (held at 30), the resolution starts again from
+  // the top: it was lowered trying to keep 60, and 33 ms may well fit it
+  setBudget(ms) {
+    if (ms > this.budget + 1 && this.dpr < this.maxDpr) { this.dpr = this.maxDpr; this.renderer.setPixelRatio(this.dpr); this.resize(); }
+    this.budget = ms; this.ftAvg = ms; this.dynT = 0;
+  }
+
+  // dynamic resolution: keep the frame time under budget (the frame rate the game aims
+  // at: held at 30, a frame of 33 ms is on time, not slow)
   _dynamicRes(dt) {
     if (!this.dynamic) return;
     this.ftAvg += (dt * 1000 - this.ftAvg) * 0.05;
     this.dynT += dt;
     if (this.dynT < 1.5) return;
     let d = this.dpr;
-    if (this.ftAvg > 21 && d > this.q.minDpr) d = Math.max(this.q.minDpr, d - 0.12);
-    else if (this.ftAvg < 14.5 && d < this.maxDpr) d = Math.min(this.maxDpr, d + 0.08);
+    const lo = Math.min(this.q.minDpr, this.maxDpr * 0.75);
+    if (this.ftAvg > this.budget * 1.26 && d > lo) d = Math.max(lo, d - 0.12);
+    else if (this.ftAvg < this.budget * 0.87 && d < this.maxDpr) d = Math.min(this.maxDpr, d + 0.08);
     if (d !== this.dpr) {
       this.dpr = d;
       this.renderer.setPixelRatio(d);

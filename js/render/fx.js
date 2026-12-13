@@ -209,8 +209,8 @@ export class Particles {
 
 // all the effect layers used in a race
 export class FX {
-  constructor(scene, quality = 'high') {
-    const k = quality === 'low' ? 0.5 : 1;
+  constructor(scene, quality = 'high', share = null) {
+    const k = share ?? (quality === 'low' ? 0.5 : 1);
     this.k = k;
     this.dust = new Particles(Math.round(1400 * k), { tex: 'puff', renderOrder: 11 });
     this.smoke = new Particles(Math.round(300 * k), { tex: 'puff', renderOrder: 12 });

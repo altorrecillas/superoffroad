@@ -838,6 +838,7 @@ export function installNet(Game) {
       this.world.setRace(this.race);
       this.world.setGhosts([]);
       this._applyGuide();
+      this.world.warmUp();
       const me = this.race.racers.find(mine);
       this.raceLog = me ? { me, nitro: 0, walls: 0, lastInFinal: false } : null;
       // our own truck, simulated here too so it answers the finger at once

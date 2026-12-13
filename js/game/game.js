@@ -38,6 +38,7 @@ import { installNet, WORD } from './netgame.js';
 import { VOICE_LINES } from '../audio/voicelines.js';
 import { installPhotoFinish } from './photofinish.js';
 import { LensDirt } from '../render/lens.js';
+import { FramePacer } from '../core/pace.js';
 
 const DT = 1 / 120;
 const COAST = { steer: 0, throttle: 0, brake: 0, nitro: false }; // a fourth player's place, on four phones
@@ -52,6 +53,8 @@ const LS_OPT = 'sor.options.v1';
 const params = new URLSearchParams(location.search);
 
 function isTouch() { return matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window; }
+// TV sticks and boxes (Fire TV and its Silk browser, Android TV, smart TVs, Chromecast)
+const IS_TV = /\bAFT[A-Z0-9]|\bSilk\/|Android TV|GoogleTV|SMART-?TV|SmartTV|Tizen|Web0S|webOS|BRAVIA|HbbTV|CrKey|AppleTV|Roku/i.test(navigator.userAgent);
 function defaultQuality() {
   if (params.get('q')) return params.get('q');
   const small = Math.min(screen.width, screen.height) < 520;
@@ -64,6 +67,11 @@ function defaultQuality() {
   } catch (e) { /* ignore */ }
   const weak = /mali-g[4-5]\d\b|mali-t|adreno \(tm\) [3-5]\d\d|adreno [3-5]\d\d|powervr|intel.*hd graphics [2-5]|swiftshader|llvmpipe/.test(gpu);
   const mem = navigator.deviceMemory || 8;
+  // TV sticks and boxes and the smallest GPUs: a cheap phone's chip driving a big screen.
+  // MÍNIMA
+  const tv = IS_TV;
+  const tiny = /mali-4\d\d|mali-t[67]\d\d|mali-g31|mali-g51|powervr rogue ge|\bge8\d{3}|adreno \(tm\) 3\d\d|adreno 3\d\d|videocore/.test(gpu);
+  if (tv || tiny || mem <= 1) return 'tv';
   if (weak || mem <= 2) return 'low';
   // phones start at medium (iPhones with 2-3 GB can lose the page to big GPU buffers);
   // tablets and computers at high. Dynamic resolution adjusts from there.
@@ -114,9 +122,9 @@ function trackThumb(def) {
 // The options a value must be one of. Saved options that are not (damaged, or from an
 // older version) go back to their default instead of breaking the game.
 const OPT_VALUES = {
-  quality: ['auto', 'low', 'medium', 'high'], camera: ['classic', 'zoom', 'follow'], touch: ['buttons', 'stick', 'tilt'], touchSide: ['right', 'left'],
+  quality: ['auto', 'tv', 'low', 'medium', 'high'], camera: ['classic', 'zoom', 'follow'], touch: ['buttons', 'stick', 'tilt'], touchSide: ['right', 'left'],
   touchSize: ['s', 'm', 'l'], nitroPos: ['both', 'gas', 'steer'], voice: ['es', 'en', false], assist: ['off', 'soft', 'strong'],
-  pack: ['all', 'classic', 'pak'], vehicle: ['truck', 'buggy'], lastTruck: PLAYER_TRUCKS, netMode: ['champ', 'quick'],
+  pack: ['all', 'classic', 'pak'], vehicle: ['truck', 'buggy'], lastTruck: PLAYER_TRUCKS, netMode: ['champ', 'quick'], fpsLimit: ['auto', '60', '30', 'max'],
 };
 const OPT_BOOL = ['autoGas', 'fps', 'haptics', 'fullscreen', 'guide', 'subs', 'cvd'];
 const OPT_RANGE = { music: [0, 10, true], sfx: [0, 10, true], zoomLevel: [0.3, 1], followZoom: [0.6, 1.8] };
@@ -126,6 +134,9 @@ export class Game {
     const defaults = {
       quality: 'auto', camera: isTouch() ? 'zoom' : 'classic', music: 7, sfx: 8, touch: 'buttons', touchSide: 'right', touchSize: 'm', nitroPos: 'both', autoGas: false, fps: false, voice: 'es', haptics: true, fullscreen: true,
       assist: isTouch() ? 'soft' : 'off', difficulty: 'normal', guide: true, subs: false, cvd: false,
+      fpsLimit: 'auto',
+      // a TV remote's cross cannot press up and a side at once: the truck accelerates by itself
+      ...(IS_TV ? { autoGas: true } : {}),
     };
     this.opt = Object.assign({}, defaults, this._loadOpt());
     if (this.opt.voice === true) this.opt.voice = 'es'; // (before v0.70 the announcer was only on or off, in English)
@@ -138,6 +149,34 @@ export class Game {
     this.acc = 0;
     this.frameEvents = [];
     this.net = null; // a two-phone game (js/game/netgame.js)
+    this.pacer = new FramePacer(0); // (its limit is set once the drawing quality is known: _applyPace)
+  }
+  // OPCIONES → LÍMITE DE FPS. AUTO: a phone or a TV at 60 at most (battery and heat; a
+  // computer keeps its screen's rate), and held at 30 once it shows it cannot keep up
+  // (evenly 30 looks smoother than 40-something with jerks)
+  _paceLimit() {
+    const v = this.opt.fpsLimit;
+    if (v === 'max') return 0;
+    if (v === '30' || (v === 'auto' && this._slow)) return 30;
+    if (v === '60') return 60;
+    return isTouch() || IS_TV || (this.view && this.view.qualityName === 'tv') ? 60 : 0;
+  }
+  _applyPace() {
+    const l = this._paceLimit();
+    this.pacer.setLimit(l);
+    if (this.view) this.view.setBudget(1000 / (l || 60));
+  }
+  // AUTO: a device that stays well under 60 in a race (after its first seconds, when a
+  // new circuit's shaders may still be compiling) is held at 30 from then on
+  _watchPace(dt) {
+    if (this.opt.fpsLimit !== 'auto' || this._slow || this.state !== 'race' || this.paused || this.attract || !this.race || this.race.time < 3) { this._pw = null; return; }
+    const w = this._pw || (this._pw = { t: 0, n: 0, strikes: this._pw0 || 0 });
+    w.t += dt; w.n++;
+    if (w.t < 3) return;
+    const fps = w.n / w.t;
+    this._pw = null;
+    this._pw0 = fps < 48 ? w.strikes + 1 : 0;
+    if (this._pw0 >= 2) { this._slow = true; this._applyPace(); }
   }
   _loadOpt() { try { const o = JSON.parse(localStorage.getItem(LS_OPT)); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (e) { return {}; } }
   // every saved option back within what the game understands
@@ -179,6 +218,8 @@ export class Game {
     const q = this.opt.quality === 'auto' ? defaultQuality() : this.opt.quality;
     this.view = new Scene3D(document.getElementById('app'), q);
     this.view.dynamic = !params.get('frames');
+    this._applyPace();
+    document.body.classList.toggle('q-tv', this.view.qualityName === 'tv'); // (css: no costly effects)
     this.input = new Input();
     this.haptics = new Haptics(this.input, this.opt);
     this.audio = new Audio(this.opt);
@@ -294,7 +335,8 @@ export class Game {
   // anyway: a page that stopped drawing would be the end of the game for the player.
   frame(now) {
     let go = true;
-    try { go = this._frame(now) !== false; } catch (e) { this._frameError(e); }
+    // (with the frame limit, a faster screen's extra calls do nothing at all)
+    if (this.pacer.tick(now)) { try { go = this._frame(now) !== false; } catch (e) { this._frameError(e); } }
     if (go) requestAnimationFrame((t) => this.frame(t));
   }
   _frameError(e) {
@@ -311,6 +353,7 @@ export class Game {
     this.last = now;
     this.input.update();
     this.touch.update(dt);
+    this._watchPace(dt);
     this.fpsAcc = (this.fpsAcc || 0) + dt; this.fpsN = (this.fpsN || 0) + 1;
     if (this.fpsAcc > 0.5) { this.fps = this.fpsN / this.fpsAcc; this.fpsAcc = 0; this.fpsN = 0; this._fpsShow(); }
 
@@ -572,6 +615,7 @@ export class Game {
       this.trial = { key, rec: loadGhost(key), recorder: new GhostRecorder(me), me, iron, medal: got ? got.m : null };
     }
     this.world.setGhosts(this.trial ? [{ g: this.trial.rec, kind: 'me' }, { g: this.trial.iron, kind: 'iron' }] : []);
+    if (!this.attract) this.world.warmUp(); // (not the demo behind the menus: it would hold them up)
     this.acc = 0;
     this.audio.startRace(this.race);
     if (this.attract) {
@@ -1878,7 +1922,8 @@ export class Game {
     this.ui.hide('pause');
     const o = this.opt;
     const defs = [
-      { k: 'quality', name: 'CALIDAD GRÁFICA', short: 'CALIDAD', vals: ['auto', 'low', 'medium', 'high'], lab: { auto: 'AUTO', low: 'BAJA', medium: 'MEDIA', high: 'ALTA' } },
+      { k: 'quality', name: 'CALIDAD GRÁFICA', short: 'CALIDAD', vals: ['auto', 'tv', 'low', 'medium', 'high'], lab: { auto: 'AUTO', tv: 'MÍNIMA', low: 'BAJA', medium: 'MEDIA', high: 'ALTA' } },
+      { k: 'fpsLimit', name: 'LÍMITE DE FPS', short: 'LÍMITE FPS', vals: ['auto', '60', '30', 'max'], lab: { auto: 'AUTO', 60: '60', 30: '30', max: 'NINGUNO' } },
       { k: 'camera', name: 'CÁMARA', vals: ['classic', 'zoom', 'follow'], lab: { classic: 'CLÁSICA', zoom: 'DINÁMICA', follow: 'PERSECUCIÓN' } },
       { k: 'music', name: 'MÚSICA', vals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
       { k: 'sfx', name: 'EFECTOS', vals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
@@ -1905,6 +1950,18 @@ export class Game {
         ${defs.map((d) => `<div class="btn" data-k="${d.k}"${d.pick ? '' : ' data-opt'}><span class="ln">${d.name}</span><span class="sn">${d.short || d.name}</span> <span class="val"></span></div>`).join('')}
         <div class="btn primary" data-k="back">VOLVER</div>
       </div><div class="hint-keys"><span class="ohint"></span>${isTouch() ? 'Toca una opción para cambiarla' : '← → CAMBIAR'}</div></div>`);
+    // VOLVER takes the cells the last options leave free in their row (2 or 3 columns,
+    // depending on the screen) instead of a row of its own: a phone on its side keeps every
+    // option on one screen
+    const backBtn = el.querySelector('[data-k=back]'), menuEl = el.querySelector('.menu');
+    const fitBack = () => {
+      if (!el.isConnected) { window.removeEventListener('resize', fitBack); return; }
+      const cols = getComputedStyle(menuEl).gridTemplateColumns.split(' ').filter(Boolean).length || 1;
+      const free = (cols - (defs.length % cols)) % cols;
+      backBtn.style.gridColumn = free ? `span ${free}` : '1 / -1';
+    };
+    fitBack();
+    window.addEventListener('resize', fitBack);
     const paintHint = () => {
       const lvl = ASSIST_LEVELS[o.assist] || 0;
       el.querySelector('.ohint').textContent = lvl ? `Dirección asistida ${lvl > 1 ? 'fuerte' : 'suave'}: premios −${lvl * 10} %. ` : '';
@@ -1981,6 +2038,7 @@ export class Game {
       if (d.k === 'guide' && this.race && !this.attract && !this.replayView) this._applyGuide();
       if (d.k === 'voice') this.audio.setVoice(o.voice);
       if (d.k === 'cvd') this._applyCvd();
+      if (d.k === 'fpsLimit') { this._slow = false; this._pw0 = 0; this._applyPace(); }
       if (d.k === 'subs' && !o.subs) this._subtitle(null);
       if (d.k === 'assist') {
         // also in the middle of a race (pause menu); the prize follows the strongest level used

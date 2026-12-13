@@ -75,7 +75,9 @@ check(pinch.scale === 1, 'page scale stays at 1');
 // sound: iOS only lets audio start inside a tap; a real tap on the title must unlock it
 const before = await page.evaluate(() => window.__game.audio.ctx && window.__game.audio.ctx.state);
 await page.touchscreen.tap(viewport.width / 2, viewport.height / 2);
-await page.waitForTimeout(1200);
+// (the menu comes after a fade: on a slow machine give it a few seconds)
+for (let i = 0; i < 30 && await page.evaluate(() => window.__game.state) !== 'menu'; i++) await page.waitForTimeout(200);
+await page.waitForTimeout(400);
 const snd = await page.evaluate(() => ({ state: window.__game.audio.ctx && window.__game.audio.ctx.state, game: window.__game.state, music: !!window.__game.audio.musicEl }));
 check(snd.state === 'running', `a tap starts the sound (${before} -> ${snd.state})`);
 check(snd.game === 'menu', 'the tap opens the menu');

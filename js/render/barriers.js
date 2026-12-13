@@ -29,7 +29,7 @@ export function buildBarriers(track, opts = {}) {
   for (const r of raw) {
     if (r.length < 6) continue;
     const sm = smoothLine(r, 3, 0.5);
-    const line = resampleLine(sm, 0.42);
+    const line = resampleLine(sm, opts.step ?? 0.42); // (MÍNIMA: longer steps, half the triangles)
     // align stripe phase so closed loops wrap seamlessly
     const L = line.length2;
     const stripeLen = line.closed ? L / Math.max(2, Math.round(L / (STRIPE * 2))) / 2 : STRIPE;

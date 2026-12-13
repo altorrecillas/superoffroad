@@ -86,10 +86,13 @@ export class Link {
   }
 
   // (nothing once the link is going: Safari complains about a send it could not finish
-  // even when the error is caught)
-  send(m) { if (!this.closed && !this.quiet && this.rel && this.rel.readyState === 'open') { try { this.rel.send(JSON.stringify(m)); } catch (e) { /* closing */ } } }
+  // even when the error is caught. Right after the connection is closed its channels
+  // still say 'open' for a moment, in Chrome and in Safari: the connection's own state
+  // says it at once)
+  _can(ch) { return !this.closed && !this.quiet && ch && ch.readyState === 'open' && this.pc.signalingState !== 'closed'; }
+  send(m) { if (this._can(this.rel)) { try { this.rel.send(JSON.stringify(m)); } catch (e) { /* closing */ } } }
   // the newest state is all that matters: skip a packet rather than queue them up
-  sendFast(buf) { if (!this.closed && !this.quiet && this.fast && this.fast.readyState === 'open' && this.fast.bufferedAmount < 64000) { try { this.fast.send(buf); } catch (e) { /* closing */ } } }
+  sendFast(buf) { if (this._can(this.fast) && this.fast.bufferedAmount < 64000) { try { this.fast.send(buf); } catch (e) { /* closing */ } } }
   // the last word said (a goodbye): from now on this side only listens until it closes
   hush() { this.quiet = true; }
 

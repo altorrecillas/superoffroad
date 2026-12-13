@@ -202,6 +202,10 @@ try {
   await click(G, '#pause [data-a=quit]');
   await waitState(G, 'title', 30000);
   await waitFor(H, () => !window.__game.session.players[1].alive, null, 15000, 'host told');
+  // (its link closes meanwhile: that is no loss, and player 1 must not be told it was)
+  await H.waitForTimeout(2000);
+  const lostAfter = await H.evaluate(() => (document.querySelector('#netlost')?.textContent || '').replace(/\s+/g, ' ').trim());
+  check(!lostAfter, `no "lost" notice on player 1's phone for a player who said goodbye${lostAfter ? ` (${lostAfter.slice(0, 60)})` : ''}`);
   const left = await H.evaluate(() => { const g = window.__game; return { net: !!g.net, sessNet: !!g.session.net, bot: !!g.race.racers.find((r) => r.entry.player === 1).bot }; });
   check(left.bot && left.net === (N > 2) && left.sessNet === (N > 2), `player 2 leaves: its truck goes on for the CPU, ${N > 2 ? 'players 1 and 3 play on' : 'player 1 plays on alone (an ordinary championship again)'}`);
   if (N > 2) check(await GS[1].evaluate(() => [...document.querySelectorAll('.toast')].some((t) => /jugador 2 ha salido/i.test(t.textContent)) || !!window.__game.net), 'the third phone is told and stays in the game');
